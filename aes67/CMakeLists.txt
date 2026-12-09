@@ -25,9 +25,11 @@ target_include_directories(meros_aes67 PUBLIC include)
 # link offset, large host periods) raises it before adding this directory.
 set(MEROS_AES67_RING_FRAMES 4096 CACHE STRING "Frames per playout ring: a power of two, at least 1024")
 target_compile_definitions(meros_aes67 PUBLIC AES67_RING_FRAMES=${MEROS_AES67_RING_FRAMES})
+# Strict C11 (-std=c11, not gnu11), as a consumer may compile the sources.
 set_target_properties(meros_aes67 PROPERTIES
     C_STANDARD 11
     C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
     POSITION_INDEPENDENT_CODE ON
 )
 
@@ -45,6 +47,7 @@ endif()
 if(BUILD_TESTING)
     add_executable(test_aes67 tests/test_aes67.c)
     target_link_libraries(test_aes67 PRIVATE meros_aes67)
+    set_target_properties(test_aes67 PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     if(MSVC)
         target_compile_definitions(test_aes67 PRIVATE _CRT_SECURE_NO_WARNINGS)
     endif()

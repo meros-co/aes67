@@ -6,6 +6,11 @@
    to end through injection, and -- where the machine allows multicast on a
    loopback -- a real socket round trip. */
 
+/* nanosleep and struct ip_mreq in strict C11, as the library's sources. */
+#if defined(__linux__)
+#  define _GNU_SOURCE
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

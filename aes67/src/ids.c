@@ -8,6 +8,13 @@
    mix, so two calls in one process never collide (until the counter wraps)
    while the values look random and differ from run to run. */
 
+/* POSIX names (O_CLOEXEC) in strict C11, where glibc hides them. Not on
+   macOS or the BSDs, where it would hide arc4random_buf. */
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__OpenBSD__) \
+    && !defined(__NetBSD__) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "aes67/rtp.h"
 
 #include <stdint.h>
