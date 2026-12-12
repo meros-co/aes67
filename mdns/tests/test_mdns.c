@@ -12,6 +12,14 @@
 
 #include "mdns/mdns.h"
 
+#if defined(_WIN32)
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#  include <windows.h>
+#  include <iphlpapi.h>
+#  include <stdlib.h>
+#endif
+
 
 static int checks = 0, failures = 0;
 
@@ -367,6 +375,29 @@ static void test_browser_assembles_a_result(void)
 
 /* --------------------------------------------------------------- socket */
 
+#if defined(_WIN32)
+/* Every UDP socket this process has open is bound to loopback: none is open
+   to the network, so Windows asks no firewall question. As Windows lists
+   them, so nothing is sent anywhere to find out. */
+static bool udp_sockets_all_loopback(void)
+{
+    ULONG size = 0;
+    GetExtendedUdpTable(NULL, &size, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0);
+    MIB_UDPTABLE_OWNER_PID *t = (MIB_UDPTABLE_OWNER_PID *) malloc(size);
+    if (t == NULL || GetExtendedUdpTable(t, &size, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0) != NO_ERROR) {
+        free(t);
+        return false;
+    }
+    const DWORD me = GetCurrentProcessId();
+    bool all = true;
+    for (DWORD i = 0; i < t->dwNumEntries; ++i)
+        if (t->table[i].dwOwningPid == me && (ntohl(t->table[i].dwLocalAddr) >> 24) != 127)
+            all = false;
+    free(t);
+    return all;
+}
+#endif
+
 static void test_socket_round_trip(void)
 {
     char err[128];
@@ -381,6 +412,9 @@ static void test_socket_round_trip(void)
         mdns_close(responder);
         return;
     }
+#if defined(_WIN32)
+    CHECK(udp_sockets_all_loopback());
+#endif
     mdns_service_t svc = nmos_node();
     strcpy(svc.instance, "mdns-test-instance");
     mdns_add_service(responder, &svc);

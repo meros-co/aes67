@@ -70,6 +70,22 @@ static bool open_out_socket(aes67_tx_t *tx, aes67_sock_t *fd_out, char *errbuf, 
             aes67_closesock(fd);
             return false;
         }
+#if defined(_WIN32)
+        /* Sending on loopback: bound to it, so the first send does not bind
+           the socket to every interface (and Windows asks no firewall
+           question). Elsewhere the source stays the system's choice. */
+        if ((ntohl(iface.s_addr) >> 24) == 127) {
+            struct sockaddr_in local;
+            memset(&local, 0, sizeof local);
+            local.sin_family = AF_INET;
+            local.sin_addr = iface;
+            if (bind(fd, (struct sockaddr *) &local, sizeof local) != 0) {
+                snprintf(errbuf, errlen, "bind %s: error %d", tx->cfg.iface_ip, aes67_sockerr());
+                aes67_closesock(fd);
+                return false;
+            }
+        }
+#endif
     }
     const int ttl = tx->cfg.ttl ? tx->cfg.ttl : 15;
     setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, (const char *) &ttl, sizeof ttl);

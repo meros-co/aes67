@@ -26,6 +26,7 @@
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
 #  include <windows.h>
+#  include <iphlpapi.h>
 #  define sleep_ms(ms) Sleep(ms)
    typedef SOCKET test_sock_t;
 #  define TEST_BAD_SOCK INVALID_SOCKET
@@ -272,6 +273,29 @@ static uint32_t ip4(const char *s)
     return v;
 }
 
+#if defined(_WIN32)
+/* Every UDP socket this process has open is bound to loopback: none is open
+   to the network, so Windows asks no firewall question. As Windows lists
+   them, so nothing is sent anywhere to find out. */
+static bool udp_sockets_all_loopback(void)
+{
+    ULONG size = 0;
+    GetExtendedUdpTable(NULL, &size, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0);
+    MIB_UDPTABLE_OWNER_PID *t = (MIB_UDPTABLE_OWNER_PID *) malloc(size);
+    if (t == NULL || GetExtendedUdpTable(t, &size, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0) != NO_ERROR) {
+        free(t);
+        return false;
+    }
+    const DWORD me = GetCurrentProcessId();
+    bool all = true;
+    for (DWORD i = 0; i < t->dwNumEntries; ++i)
+        if (t->table[i].dwOwningPid == me && (ntohl(t->table[i].dwLocalAddr) >> 24) != 127)
+            all = false;
+    free(t);
+    return all;
+}
+#endif
+
 static aes67_ring_t *new_rings(int n)
 {
     aes67_ring_t *r = (aes67_ring_t *) calloc((size_t) n, sizeof *r);
@@ -286,7 +310,7 @@ static aes67_ring_t *new_rings(int n)
 static void test_netrx_sorts_one_port(void)
 {
     char err[128] = { 0 };
-    aes67_netrx_t *rx = aes67_netrx_open(NULL, err, sizeof err);
+    aes67_netrx_t *rx = aes67_netrx_open("127.0.0.1", err, sizeof err);
     CHECK(rx != NULL);
     if (rx == NULL)
         return;
@@ -461,9 +485,8 @@ static void test_netrx_from_the_wire_if_possible(void)
 
 /* A receiver on loopback is bound to loopback on Windows, not to every
    interface: the port is not open to the network, so Windows asks no firewall
-   question. A datagram to this machine's own network address on that port
-   never reaches it; one to 127.0.0.1 does. (Linux and macOS keep the wildcard
-   bind, which their multicast delivery needs.) */
+   question. It still gets what is sent to 127.0.0.1. (Linux and macOS keep the
+   wildcard bind, which their multicast delivery needs.) */
 static void test_loopback_receiver_stays_on_loopback(void)
 {
 #if defined(_WIN32)
@@ -484,27 +507,17 @@ static void test_loopback_receiver_stays_on_loopback(void)
     CHECK(slot >= 0);
     CHECK(aes67_netrx_start(rx));
 
-    /* This machine's network address: the source a UDP socket would use
-       toward a documentation address. Nothing is sent there. */
-    uint32_t lan = 0;
-    test_sock_t probe = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    struct sockaddr_in to;
-    memset(&to, 0, sizeof to);
-    to.sin_family = AF_INET;
-    to.sin_port = htons(9);
-    to.sin_addr.s_addr = ip4("192.0.2.1");
-    struct sockaddr_in local;
-    int local_len = (int) sizeof local;
-    if (probe != TEST_BAD_SOCK && connect(probe, (struct sockaddr *) &to, sizeof to) == 0
-        && getsockname(probe, (struct sockaddr *) &local, &local_len) == 0)
-        lan = local.sin_addr.s_addr;
-    if (probe != TEST_BAD_SOCK)
-        test_closesock(probe);
+    test_sock_t out = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(out != TEST_BAD_SOCK);
+    struct sockaddr_in src;
+    memset(&src, 0, sizeof src);
+    src.sin_family = AF_INET;
+    src.sin_addr.s_addr = ip4("127.0.0.1");
+    CHECK(bind(out, (struct sockaddr *) &src, sizeof src) == 0);
+    CHECK(udp_sockets_all_loopback());
 
     uint8_t packet[AES67_RTP_HEADER_BYTES + 3] = { 0 };
     aes67_rtp_header_t h = { 98, false, 1, 48, 0x3AE50002u };
-    test_sock_t out = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    CHECK(out != TEST_BAD_SOCK);
     struct sockaddr_in dst;
     memset(&dst, 0, sizeof dst);
     dst.sin_family = AF_INET;
@@ -523,18 +536,6 @@ static void test_loopback_receiver_stays_on_loopback(void)
         aes67_netrx_get_stats(rx, slot, &st);
     }
     CHECK(st.packets == 5);
-
-    if (lan == 0 || (ntohl(lan) >> 24) == 127) {
-        printf("  loopback-only bind: no network address on this machine to try\n");
-    } else {
-        dst.sin_addr.s_addr = lan;
-        for (int i = 0; i < 5; ++i)
-            sendto(out, (const char *) packet, (int) sizeof packet, 0, (struct sockaddr *) &dst, sizeof dst);
-        sleep_ms(200);
-        aes67_netrx_get_stats(rx, slot, &st);
-        CHECK(aes67_netrx_foreign_packets(rx) == 0);
-        CHECK(st.packets == 5);
-    }
     test_closesock(out);
     aes67_netrx_close(rx);
     free(r);
@@ -547,6 +548,7 @@ static void test_receive_path_end_to_end(void)
     memset(&cfg, 0, sizeof cfg);
     cfg.stream_count = 1;
     cfg.cpu = -1;
+    strcpy(cfg.iface_ip, "127.0.0.1");
     strcpy(cfg.streams[0].group, "239.69.1.1");
     cfg.streams[0].port = 5004;
     cfg.streams[0].payload_type = 98;
@@ -621,6 +623,7 @@ static void test_transmit_builds_what_receive_reads(void)
     aes67_tx_cfg_t cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.stream_count = 1;
+    strcpy(cfg.iface_ip, "127.0.0.1");
     strcpy(cfg.streams[0].group, "239.69.1.2");
     cfg.streams[0].port = 5004;
     cfg.streams[0].payload_type = 98;
@@ -700,6 +703,9 @@ static void test_socket_round_trip_if_possible(void)
         return;
     }
     aes67_tx_t *tx = aes67_tx_open(&tcfg, err, sizeof err);
+#if defined(_WIN32)
+    CHECK(udp_sockets_all_loopback());
+#endif
     if (tx == NULL) {
         printf("  socket round trip skipped: %s\n", err);
         aes67_rx_close(rx);
@@ -1127,6 +1133,7 @@ static void test_receive_decodes_l16_and_am824(void)
         memset(&cfg, 0, sizeof cfg);
         cfg.stream_count = 1;
         cfg.cpu = -1;
+        strcpy(cfg.iface_ip, "127.0.0.1");
         strcpy(cfg.streams[0].group, "239.69.1.9");
         cfg.streams[0].port = 5004;
         cfg.streams[0].payload_type = 97;
@@ -1187,6 +1194,7 @@ static void test_wide_streams_are_bounded_by_the_packet(void)
     aes67_tx_cfg_t cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.stream_count = 1;
+    strcpy(cfg.iface_ip, "127.0.0.1");
     strcpy(cfg.streams[0].group, "239.69.1.3");
     cfg.streams[0].port = 5004;
     cfg.streams[0].payload_type = 98;
@@ -1218,6 +1226,7 @@ static void test_wide_streams_are_bounded_by_the_packet(void)
     memset(&rc, 0, sizeof rc);
     rc.stream_count = 1;
     rc.cpu = -1;
+    strcpy(rc.iface_ip, "127.0.0.1");
     strcpy(rc.streams[0].group, "239.69.1.3");
     rc.streams[0].port = 5004;
     rc.streams[0].payload_type = 98;
@@ -1288,6 +1297,7 @@ static void test_identifiers_are_never_reused(void)
     aes67_tx_cfg_t cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.stream_count = 2;
+    strcpy(cfg.iface_ip, "127.0.0.1");
     for (int i = 0; i < 2; ++i) {
         strcpy(cfg.streams[i].group, "239.69.1.4");
         cfg.streams[i].port = (uint16_t) (5004 + i);
@@ -1341,6 +1351,7 @@ static void test_transmit_l16(void)
     aes67_tx_cfg_t cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.stream_count = 1;
+    strcpy(cfg.iface_ip, "127.0.0.1");
     strcpy(cfg.streams[0].group, "239.69.1.5");
     cfg.streams[0].port = 5004;
     cfg.streams[0].payload_type = 96;
@@ -1474,7 +1485,14 @@ static test_sock_t sap_listener(void)
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
     a.sin_port = htons(AES67_SAP_PORT);
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    /* Never every interface: on Windows the loopback address (which still
+       gets the group joined on it), elsewhere the group itself (which a
+       socket bound to 127.0.0.1 would not get). */
+#if defined(_WIN32)
+    a.sin_addr.s_addr = inet_addr("127.0.0.1");
+#else
+    a.sin_addr.s_addr = inet_addr(AES67_SAP_GROUP);
+#endif
     struct ip_mreq mr;
     mr.imr_multiaddr.s_addr = inet_addr(AES67_SAP_GROUP);
     mr.imr_interface.s_addr = inet_addr("127.0.0.1");
@@ -1541,6 +1559,9 @@ static void test_sap_deletion_if_possible(void)
     }
     aes67_tx_sap_delete(tx, 0);   /* never announced: sends nothing, and withdraws it */
     const test_sock_t fd = sap_listener();
+#if defined(_WIN32)
+    CHECK(udp_sockets_all_loopback());
+#endif
     if (fd == TEST_BAD_SOCK) {
         printf("  SAP deletion on the wire skipped: no loopback multicast\n");
         aes67_tx_close(tx);

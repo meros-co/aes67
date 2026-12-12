@@ -784,6 +784,14 @@ mdns_t *mdns_open(const char *hostname, const char *ipv4, char *err, size_t err_
     bind_addr.sin_family = AF_INET;
     bind_addr.sin_port = htons(MDNS_PORT);
     bind_addr.sin_addr.s_addr = INADDR_ANY;    /* the group needs the wildcard, on every OS */
+#if defined(_WIN32)
+    /* ...except Windows on loopback (tests, one machine): it still delivers
+       the group joined on that interface to a socket bound to its address,
+       and a port bound only there is not open to the network, so Windows
+       asks no firewall question. Every real interface keeps the wildcard. */
+    if (m->addr_text[0] && (ntohl(inet_addr(m->addr_text)) >> 24) == 127)
+        bind_addr.sin_addr.s_addr = inet_addr(m->addr_text);
+#endif
     if (bind(m->sock, (struct sockaddr *) &bind_addr, sizeof bind_addr) != 0) {
         if (err) copy_str(err, err_len, "bind 5353 failed: another responder owns the port without address reuse");
         mdns_closesock(m->sock);
