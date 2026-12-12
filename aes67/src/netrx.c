@@ -279,6 +279,14 @@ static int open_port(aes67_netrx_t *rx, uint16_t port, char *errbuf, size_t errl
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
+#if defined(_WIN32)
+    /* Receiving on loopback (tests, one machine): bound to it, so the port is
+       not open to the network and Windows asks no firewall question. Windows
+       still delivers the groups joined on that interface to a socket bound to
+       its address; Linux and macOS would not, so they keep the wildcard. */
+    if ((ntohl(rx->iface) >> 24) == 127)
+        addr.sin_addr.s_addr = rx->iface;
+#endif
     if (bind(fd, (struct sockaddr *) &addr, sizeof addr) != 0) {
         snprintf(errbuf, errlen, "bind port %u: error %d", port, aes67_sockerr());
         aes67_closesock(fd);

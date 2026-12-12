@@ -459,6 +459,88 @@ static void test_netrx_from_the_wire_if_possible(void)
     free(r1); free(r2);
 }
 
+/* A receiver on loopback is bound to loopback on Windows, not to every
+   interface: the port is not open to the network, so Windows asks no firewall
+   question. A datagram to this machine's own network address on that port
+   never reaches it; one to 127.0.0.1 does. (Linux and macOS keep the wildcard
+   bind, which their multicast delivery needs.) */
+static void test_loopback_receiver_stays_on_loopback(void)
+{
+#if defined(_WIN32)
+    char err[128] = { 0 };
+    aes67_netrx_t *rx = aes67_netrx_open("127.0.0.1", err, sizeof err);
+    CHECK(rx != NULL);
+    if (rx == NULL)
+        return;
+    aes67_ring_t *r = new_rings(1);
+    aes67_netrx_stream_cfg_t c;
+    memset(&c, 0, sizeof c);
+    c.group = ip4("127.0.0.1");
+    c.port = 15020;
+    c.payload_type = 98;
+    c.channels = 1;
+    c.rings = r;
+    const int slot = aes67_netrx_add_stream(rx, &c, err, sizeof err);
+    CHECK(slot >= 0);
+    CHECK(aes67_netrx_start(rx));
+
+    /* This machine's network address: the source a UDP socket would use
+       toward a documentation address. Nothing is sent there. */
+    uint32_t lan = 0;
+    test_sock_t probe = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    struct sockaddr_in to;
+    memset(&to, 0, sizeof to);
+    to.sin_family = AF_INET;
+    to.sin_port = htons(9);
+    to.sin_addr.s_addr = ip4("192.0.2.1");
+    struct sockaddr_in local;
+    int local_len = (int) sizeof local;
+    if (probe != TEST_BAD_SOCK && connect(probe, (struct sockaddr *) &to, sizeof to) == 0
+        && getsockname(probe, (struct sockaddr *) &local, &local_len) == 0)
+        lan = local.sin_addr.s_addr;
+    if (probe != TEST_BAD_SOCK)
+        test_closesock(probe);
+
+    uint8_t packet[AES67_RTP_HEADER_BYTES + 3] = { 0 };
+    aes67_rtp_header_t h = { 98, false, 1, 48, 0x3AE50002u };
+    test_sock_t out = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(out != TEST_BAD_SOCK);
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof dst);
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(15020);
+    dst.sin_addr.s_addr = ip4("127.0.0.1");
+    for (int i = 0; i < 5; ++i) {
+        h.sequence = (uint16_t) (1 + i);
+        h.timestamp = (uint32_t) (48 * (1 + i));
+        aes67_rtp_write_header(packet, &h);
+        sendto(out, (const char *) packet, (int) sizeof packet, 0, (struct sockaddr *) &dst, sizeof dst);
+    }
+    aes67_netrx_stats_t st;
+    memset(&st, 0, sizeof st);
+    for (int tries = 0; tries < 100 && st.packets < 5; ++tries) {
+        sleep_ms(10);
+        aes67_netrx_get_stats(rx, slot, &st);
+    }
+    CHECK(st.packets == 5);
+
+    if (lan == 0 || (ntohl(lan) >> 24) == 127) {
+        printf("  loopback-only bind: no network address on this machine to try\n");
+    } else {
+        dst.sin_addr.s_addr = lan;
+        for (int i = 0; i < 5; ++i)
+            sendto(out, (const char *) packet, (int) sizeof packet, 0, (struct sockaddr *) &dst, sizeof dst);
+        sleep_ms(200);
+        aes67_netrx_get_stats(rx, slot, &st);
+        CHECK(aes67_netrx_foreign_packets(rx) == 0);
+        CHECK(st.packets == 5);
+    }
+    test_closesock(out);
+    aes67_netrx_close(rx);
+    free(r);
+#endif
+}
+
 static void test_receive_path_end_to_end(void)
 {
     aes67_rx_cfg_t cfg;
@@ -1507,6 +1589,7 @@ int main(void)
     test_packets_into_the_callers_rings();
     test_netrx_sorts_one_port();
     test_netrx_from_the_wire_if_possible();
+    test_loopback_receiver_stays_on_loopback();
     test_receive_path_end_to_end();
     test_transmit_builds_what_receive_reads();
     test_socket_round_trip_if_possible();
